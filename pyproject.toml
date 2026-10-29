@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agy-stats"
+version = "1.0.0"
+description = "Antigravity Token 消耗统计与可视化看板 (CLI & Web Dashboard)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "Apache-2.0" }
+authors = [
+    { name = "DeepJH" }
+]
+keywords = [
+    "antigravity",
+    "antigravity-cli",
+    "token-counter",
+    "cli",
+    "dashboard",
+    "visualization"
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/DeepJH/agy-stats"
+Repository = "https://github.com/DeepJH/agy-stats.git"
+Issues = "https://github.com/DeepJH/agy-stats/issues"
+
+[project.scripts]
+agy-stats = "agy_stats.cli:main"
