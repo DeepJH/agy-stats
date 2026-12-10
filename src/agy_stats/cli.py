@@ -30,12 +30,95 @@ def get_default_base_dir():
     return os.environ.get("ANTIGRAVITY_DATA_DIR", os.path.expanduser("~/.gemini/antigravity-cli"))
 
 
+def get_default_orca_sessions_dir():
+    """获取 Orca 托管的 Antigravity CLI 会话根目录"""
+    return os.path.expanduser("~/.config/orca/agy-sessions")
+
+
+def _is_data_dir(path):
+    """判断目录是否为有效的 Antigravity 数据目录"""
+    return (
+        os.path.isdir(os.path.join(path, "brain"))
+        or os.path.exists(os.path.join(path, "conversation_summaries.db"))
+    )
+
+
+def _expand_data_dir(path):
+    """展开单个数据目录；若传入的是多会话父目录（如 agy-sessions），则展开其有效子目录"""
+    d = os.path.expanduser(path)
+    if _is_data_dir(d):
+        return [d]
+    if os.path.isdir(d):
+        children = [
+            c for c in sorted(glob.glob(os.path.join(d, "*")))
+            if os.path.isdir(c) and _is_data_dir(c)
+        ]
+        if children:
+            return children
+    return [d]
+
+
 def resolve_paths(custom_base_dir=None):
     """解析数据库和 brain 日志目录的绝对路径"""
     base_dir = os.path.expanduser(custom_base_dir) if custom_base_dir else get_default_base_dir()
     db_path = os.path.join(base_dir, "conversation_summaries.db")
     log_dir = os.path.join(base_dir, "brain")
     return db_path, log_dir
+
+
+def resolve_all_paths(custom_base_dir=None):
+    """解析所有有效数据源的 (db_path, log_dir) 列表，兼容新版 Orca 隔离会话目录"""
+    if custom_base_dir:
+        dirs = _expand_data_dir(custom_base_dir)
+    elif "ANTIGRAVITY_DATA_DIR" in os.environ:
+        dirs = _expand_data_dir(os.environ["ANTIGRAVITY_DATA_DIR"])
+    else:
+        dirs = []
+        default_dir = os.path.expanduser("~/.gemini/antigravity-cli")
+        if os.path.exists(default_dir):
+            dirs.append(default_dir)
+        orca_dir = get_default_orca_sessions_dir()
+        if os.path.isdir(orca_dir):
+            for c in sorted(glob.glob(os.path.join(orca_dir, "*"))):
+                if os.path.isdir(c) and _is_data_dir(c):
+                    dirs.append(c)
+        if not dirs:
+            dirs.append(default_dir)
+
+    seen = set()
+    result = []
+    for d in dirs:
+        real = os.path.realpath(d)
+        if real in seen:
+            continue
+        seen.add(real)
+        result.append((os.path.join(d, "conversation_summaries.db"), os.path.join(d, "brain")))
+    return result
+
+
+def _normalize_paths(paths, default_index):
+    """将单个路径、路径列表或 None 统一归一化为路径列表"""
+    if paths is None:
+        return [pair[default_index] for pair in resolve_all_paths()]
+    if isinstance(paths, str):
+        return [paths]
+    return list(paths)
+
+
+def _collect_transcript_paths(log_dirs):
+    """扫描多个 brain 日志目录并去重所有 transcript.jsonl 路径"""
+    seen = set()
+    paths = []
+    for ld in log_dirs:
+        if not ld:
+            continue
+        for p in glob.glob(os.path.join(ld, "*", ".system_generated", "logs", "transcript.jsonl")):
+            real = os.path.realpath(p)
+            if real in seen:
+                continue
+            seen.add(real)
+            paths.append(p)
+    return paths
 
 
 # ---------------------------------------------------------------------------
@@ -132,29 +215,28 @@ def open_browser(url):
 # ---------------------------------------------------------------------------
 
 def load_conversation_titles(db_path=None):
-    """读取 SQLite 中的会话 ID 对应标题"""
-    if db_path is None:
-        db_path, _ = resolve_paths()
+    """读取 SQLite 中的会话 ID 对应标题（支持单个或多个数据库路径）"""
+    db_paths = _normalize_paths(db_path, 0)
     titles = {}
-    if os.path.exists(db_path):
-        try:
-            conn = sqlite3.connect(db_path)
-            cur = conn.cursor()
-            for row in cur.execute("SELECT conversation_id, title FROM conversation_summaries"):
-                titles[row[0]] = row[1]
-            conn.close()
-        except Exception:
-            pass
+    for path in db_paths:
+        if path and os.path.exists(path):
+            try:
+                conn = sqlite3.connect(path)
+                cur = conn.cursor()
+                for row in cur.execute("SELECT conversation_id, title FROM conversation_summaries"):
+                    if row[0] and row[1]:
+                        titles[row[0]] = row[1]
+                conn.close()
+            except Exception:
+                pass
     return titles
 
 
 def get_available_dates(log_dir=None):
     """扫描所有日志，获取所有存在记录的日期列表（倒序）"""
-    if log_dir is None:
-        _, log_dir = resolve_paths()
+    log_dirs = _normalize_paths(log_dir, 1)
     dates = set()
-    log_pattern = os.path.join(log_dir, "*", ".system_generated", "logs", "transcript.jsonl")
-    for p in glob.glob(log_pattern):
+    for p in _collect_transcript_paths(log_dirs):
         try:
             with open(p, "r", encoding="utf-8") as f:
                 for line in f:
@@ -172,10 +254,13 @@ def get_available_dates(log_dir=None):
 
 def get_overview_stats(db_path=None, log_dir=None):
     """单次扫描日志，同时高效计算 近24小时、近7天、近30天 的统计，且图为7天"""
-    if db_path is None or log_dir is None:
-        default_db, default_log = resolve_paths()
-        db_path = db_path or default_db
-        log_dir = log_dir or default_log
+    if db_path is None and log_dir is None:
+        sources = resolve_all_paths()
+        db_paths = [db for db, _ in sources]
+        log_dirs = [ld for _, ld in sources]
+    else:
+        db_paths = _normalize_paths(db_path, 0)
+        log_dirs = _normalize_paths(log_dir, 1)
 
     now_dt = datetime.now().astimezone()
     today_str = now_dt.strftime("%Y-%m-%d")
@@ -187,7 +272,7 @@ def get_overview_stats(db_path=None, log_dir=None):
     start_30d_dt = now_dt - timedelta(days=29)
     start_30d_str = start_30d_dt.strftime("%Y-%m-%d")
 
-    titles = load_conversation_titles(db_path)
+    titles = load_conversation_titles(db_paths)
 
     # 初始化 7 日的按天槽位
     daily_7d = {}
@@ -208,7 +293,7 @@ def get_overview_stats(db_path=None, log_dir=None):
     s30_in = s30_out = s30_cac = s30_calls = 0
     sess_30d = defaultdict(lambda: {"input": 0, "output": 0, "cache": 0, "calls": 0, "title": "", "id": ""})
 
-    paths = glob.glob(os.path.join(log_dir, "*", ".system_generated", "logs", "transcript.jsonl"))
+    paths = _collect_transcript_paths(log_dirs)
     for p in paths:
         parts = p.split(os.sep)
         sid = parts[-4] if len(parts) >= 4 else "unknown"
@@ -347,14 +432,17 @@ def get_token_stats(mode="24h", target_date=None, days=7, start_date=None, end_d
       - 'days': 过去 N 天 (例如 7、30，多天按自然日槽位)
       - 'range': 指定起止日期 start_date ~ end_date (按自然日槽位)
     """
-    if db_path is None or log_dir is None:
-        default_db, default_log = resolve_paths()
-        db_path = db_path or default_db
-        log_dir = log_dir or default_log
+    if db_path is None and log_dir is None:
+        sources = resolve_all_paths()
+        db_paths = [db for db, _ in sources]
+        log_dirs = [ld for _, ld in sources]
+    else:
+        db_paths = _normalize_paths(db_path, 0)
+        log_dirs = _normalize_paths(log_dir, 1)
 
     now_dt = datetime.now().astimezone()
     today_local = now_dt.strftime("%Y-%m-%d")
-    titles = load_conversation_titles(db_path)
+    titles = load_conversation_titles(db_paths)
 
     granularity = "daily"
     slots = {}
@@ -421,8 +509,7 @@ def get_token_stats(mode="24h", target_date=None, days=7, start_date=None, end_d
     sessions = defaultdict(lambda: {"input": 0, "output": 0, "cache": 0, "calls": 0, "title": "", "id": ""})
     total_in, total_out, total_cache, total_calls = 0, 0, 0, 0
 
-    log_pattern = os.path.join(log_dir, "*", ".system_generated", "logs", "transcript.jsonl")
-    paths = glob.glob(log_pattern)
+    paths = _collect_transcript_paths(log_dirs)
 
     for p in paths:
         parts = p.split(os.sep)
@@ -1107,7 +1194,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
     custom_data_dir = None
 
     def do_GET(self):
-        db_path, log_dir = resolve_paths(self.custom_data_dir)
+        sources = resolve_all_paths(self.custom_data_dir)
+        db_paths = [db for db, _ in sources]
+        log_dirs = [ld for _, ld in sources]
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/stats":
             qs = urllib.parse.parse_qs(parsed.query)
@@ -1123,8 +1212,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 days=days,
                 start_date=start_date,
                 end_date=end_date,
-                db_path=db_path,
-                log_dir=log_dir
+                db_path=db_paths,
+                log_dir=log_dirs
             )
             body = json.dumps(stats).encode("utf-8")
             self.send_response(200)
@@ -1134,7 +1223,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif parsed.path == "/api/dates":
-            dates = get_available_dates(log_dir)
+            dates = get_available_dates(log_dirs)
             body = json.dumps(dates).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1179,10 +1268,12 @@ def main():
     parser.add_argument("--interval", "-i", type=int, default=3,
                         help="终端持续刷新间隔秒数 (默认 3s)")
     parser.add_argument("--data-dir", type=str, default=None,
-                        help="自定义 Antigravity 数据根目录 (默认读取 $ANTIGRAVITY_DATA_DIR 或 ~/.gemini/antigravity-cli)")
+                        help="自定义 Antigravity 数据根目录 (默认自动聚合 ~/.gemini/antigravity-cli 与 ~/.config/orca/agy-sessions/*，或读取 $ANTIGRAVITY_DATA_DIR)")
     args = parser.parse_args()
 
-    db_path, log_dir = resolve_paths(args.data_dir)
+    sources = resolve_all_paths(args.data_dir)
+    db_path = [db for db, _ in sources]
+    log_dir = [ld for _, ld in sources]
 
     if args.web:
         DashboardHandler.custom_data_dir = args.data_dir
@@ -1213,6 +1304,9 @@ def main():
     elif args.watch:
         try:
             while True:
+                sources = resolve_all_paths(args.data_dir)
+                db_path = [db for db, _ in sources]
+                log_dir = [ld for _, ld in sources]
                 sys.stdout.write("\033[2J\033[H")
                 if args.days:
                     stats = get_token_stats(mode="days", days=args.days, db_path=db_path, log_dir=log_dir)
